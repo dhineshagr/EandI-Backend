@@ -2377,12 +2377,14 @@ router.get(
    - return_processing_mode = "automatic" | "manual"
 
    AUTOMATIC RETURN
-   - Inherit Supplier / Contract / Report Period / Posting Period.
+   - Inherit Supplier and Contract from linked report.
+   - Report Period(s) and Posting Period(s) are selected by the user.
    - Copy approved source rows from Cur_Invoice_Detail.
    - Reverse Purchase Dollars and CAF Dollars.
 
    MANUAL RETURN
-   - Inherit Supplier / Contract / Report Period / Posting Period.
+   - Inherit Supplier and Contract from linked report.
+   - Report Period(s) and Posting Period(s) are selected by the user.
    - Use manually submitted detail rows.
    - Do not automatically copy or reverse source rows.
 
@@ -2547,38 +2549,37 @@ router.post("/reports/manual-create", requireAuth, async (req, res, next) => {
     let resolvedPostingPeriod = null;
 
     /*
-     * Report / Accrual / Adjustment
+     * Report / Accrual / Adjustment / Return
      *
-     * Use periods selected by the user.
+     * All report types now use periods selected by the user.
      *
-     * Return inherits periods from
-     * the linked approved Sales Report
-     * or Accrual.
+     * Return behavior:
+     * - Supplier and Contract are inherited from linked report.
+     * - Report Period(s) are selected by the user.
+     * - Posting Period(s) are selected by the user.
      */
-    if (!isReturn) {
-      resolvedReportPeriods = normalizePeriods(report_periods, periods);
+    resolvedReportPeriods = normalizePeriods(report_periods, periods);
 
-      resolvedPostingPeriods = normalizePeriods(posting_periods, []);
+    resolvedPostingPeriods = normalizePeriods(posting_periods, []);
 
-      if (resolvedReportPeriods.length === 0) {
-        return res.status(400).json({
-          error: "At least one Report Period is required",
-          code: "REPORT_PERIOD_REQUIRED",
-        });
-      }
-
-      if (resolvedPostingPeriods.length === 0) {
-        return res.status(400).json({
-          error: "At least one Posting Period is required",
-          code: "POSTING_PERIOD_REQUIRED",
-        });
-      }
-
-      resolvedPostingPeriodStart = resolvedPostingPeriods[0];
-
-      resolvedPostingPeriod =
-        resolvedPostingPeriods[resolvedPostingPeriods.length - 1];
+    if (resolvedReportPeriods.length === 0) {
+      return res.status(400).json({
+        error: "At least one Report Period is required",
+        code: "REPORT_PERIOD_REQUIRED",
+      });
     }
+
+    if (resolvedPostingPeriods.length === 0) {
+      return res.status(400).json({
+        error: "At least one Posting Period is required",
+        code: "POSTING_PERIOD_REQUIRED",
+      });
+    }
+
+    resolvedPostingPeriodStart = resolvedPostingPeriods[0];
+
+    resolvedPostingPeriod =
+      resolvedPostingPeriods[resolvedPostingPeriods.length - 1];
 
     /* ================================================================
          SUPPLIER / CONTRACT
@@ -2637,6 +2638,11 @@ router.post("/reports/manual-create", requireAuth, async (req, res, next) => {
          Manual:
          - use submitted rows
          - do not copy/reverse source rows
+
+         NEW PERIOD BEHAVIOR:
+         - Supplier and Contract are inherited.
+         - Report Period(s) are selected by user.
+         - Posting Period(s) are selected by user.
       ================================================================ */
 
     if (isReturn) {
@@ -2754,110 +2760,15 @@ router.post("/reports/manual-create", requireAuth, async (req, res, next) => {
 
       resolvedContractId = nullIfEmpty(linkedReport.contract_id);
 
-      /* ==============================================================
-           INHERIT REPORT PERIOD(S)
-        ============================================================== */
-
-      const { rows: linkedPeriodRows } = await query(
-        `
-          SELECT DISTINCT
-            Period AS period
-
-          FROM dbo.Report_Period
-
-          WHERE Report_Number = @p1
-
-            AND Period IS NOT NULL
-
-            AND LTRIM(
-                  RTRIM(
-                    CAST(
-                      Period AS NVARCHAR(50)
-                    )
-                  )
-                ) <> ''
-
-          ORDER BY Period;
-          `,
-        [linkedReportNumber],
-      );
-
-      resolvedReportPeriods = linkedPeriodRows
-        .map((item) => String(item.period || "").trim())
-        .filter(Boolean);
-
       /*
-       * Backward-compatible fallback
-       * for older reports.
+       * IMPORTANT:
+       *
+       * Do NOT inherit Report Period(s).
+       * Do NOT inherit Posting Period(s).
+       *
+       * resolvedReportPeriods and resolvedPostingPeriods
+       * already contain the periods selected by the user.
        */
-      if (resolvedReportPeriods.length === 0 && linkedReport.period) {
-        const legacyPeriod = String(linkedReport.period).trim();
-
-        if (legacyPeriod.includes(" to ")) {
-          const [startPeriod, endPeriod] = legacyPeriod
-            .split(" to ")
-            .map((value) => String(value || "").trim())
-            .filter(Boolean);
-
-          resolvedReportPeriods = normalizePeriods(
-            [startPeriod, endPeriod],
-            null,
-          );
-        } else {
-          resolvedReportPeriods = normalizePeriods(
-            legacyPeriod
-              .split(",")
-              .map((value) => value.trim())
-              .filter(Boolean),
-            null,
-          );
-        }
-      }
-
-      resolvedReportPeriods = normalizePeriods(resolvedReportPeriods, null);
-
-      if (resolvedReportPeriods.length === 0) {
-        return res.status(400).json({
-          error:
-            `Linked report #${linkedReportNumber} ` +
-            "does not contain a Report Period.",
-
-          code: "RETURN_SOURCE_REPORT_PERIOD_REQUIRED",
-        });
-      }
-
-      /* ==============================================================
-           INHERIT POSTING PERIOD(S)
-        ============================================================== */
-
-      resolvedPostingPeriodStart = String(
-        linkedReport.posting_period_start ||
-          linkedReport.posting_period ||
-          resolvedReportPeriods[0] ||
-          "",
-      ).trim();
-
-      resolvedPostingPeriod = String(
-        linkedReport.posting_period ||
-          linkedReport.posting_period_start ||
-          resolvedReportPeriods[resolvedReportPeriods.length - 1] ||
-          "",
-      ).trim();
-
-      resolvedPostingPeriods = normalizePeriods(
-        [resolvedPostingPeriodStart, resolvedPostingPeriod],
-        null,
-      );
-
-      if (resolvedPostingPeriods.length === 0) {
-        return res.status(400).json({
-          error:
-            `Linked report #${linkedReportNumber} ` +
-            "does not contain a Posting Period.",
-
-          code: "RETURN_SOURCE_POSTING_PERIOD_REQUIRED",
-        });
-      }
 
       /* ==============================================================
            RETURN DETAIL ROWS
@@ -3025,7 +2936,8 @@ router.post("/reports/manual-create", requireAuth, async (req, res, next) => {
     /* ================================================================
          POSTING PERIOD LOCK VALIDATION
          ----------------------------------------------------------------
-         Return uses the inherited Posting Period(s).
+         Report, Accrual, Adjustment, and Return use the
+         Posting Period(s) selected by the user.
       ================================================================ */
 
     try {
