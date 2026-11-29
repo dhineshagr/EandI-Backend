@@ -235,6 +235,7 @@ router.post("/register", requireAuth, async (req, res) => {
       filename,
       report_type = "Sales",
       note = "",
+      report_received_date = null,
 
       // ---------------------------------------------------------------
       // NEW PERIOD MODEL
@@ -272,6 +273,36 @@ router.post("/register", requireAuth, async (req, res) => {
     report_type = String(report_type || "Sales").trim();
 
     note = note ? String(note).trim() : "";
+
+    // Change Order 2 - optional report received date (date only).
+    if (typeof report_received_date === "string") {
+      report_received_date = report_received_date.trim() || null;
+    }
+
+    if (report_received_date !== null) {
+      if (
+        typeof report_received_date !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(report_received_date) ||
+        report_received_date.startsWith("0000-")
+      ) {
+        return res.status(400).json({
+          error: "Invalid Report Received Date",
+          details: "Use YYYY-MM-DD format.",
+        });
+      }
+
+      const parsedDate = new Date(`${report_received_date}T00:00:00.000Z`);
+
+      if (
+        Number.isNaN(parsedDate.getTime()) ||
+        parsedDate.toISOString().slice(0, 10) !== report_received_date
+      ) {
+        return res.status(400).json({
+          error: "Invalid Report Received Date",
+          details: "Please enter a valid calendar date.",
+        });
+      }
+    }
 
     bp_code = bp_code ? String(bp_code).trim() : null;
 
@@ -552,6 +583,8 @@ router.post("/register", requireAuth, async (req, res) => {
 
       report_type,
 
+      report_received_date,
+
       report_period_summary: reportPeriodSummary,
 
       report_periods: normalizedReportPeriods,
@@ -595,7 +628,9 @@ router.post("/register", requireAuth, async (req, res) => {
        @p11 Contract_ID
        @p12 Related_Report_Number
 
-       @p13+ Report_Period rows
+       @p13 Report_Received_Date
+
+       @p14+ Report_Period rows
     ================================================================== */
 
     const fixedParams = [
@@ -611,6 +646,7 @@ router.post("/register", requireAuth, async (req, res) => {
       finalBpCode, // @p10
       contract_id, // @p11
       related_report_number, // @p12
+      report_received_date, // @p13
     ];
 
     /* ==================================================================
@@ -672,7 +708,9 @@ router.post("/register", requireAuth, async (req, res) => {
 
           contract_id NVARCHAR(50),
 
-          related_report_number BIGINT
+          related_report_number BIGINT,
+
+          report_received_date DATE
         );
 
         /* ==============================================================
@@ -707,7 +745,9 @@ router.post("/register", requireAuth, async (req, res) => {
 
           Contract_ID,
 
-          Related_Report_Number
+          Related_Report_Number,
+
+          Report_Received_Date
         )
 
         OUTPUT
@@ -737,7 +777,9 @@ router.post("/register", requireAuth, async (req, res) => {
 
           INSERTED.Contract_ID,
 
-          INSERTED.Related_Report_Number
+          INSERTED.Related_Report_Number,
+
+          INSERTED.Report_Received_Date
 
         INTO @InsertedReport
 
@@ -769,7 +811,9 @@ router.post("/register", requireAuth, async (req, res) => {
 
           @p11,
 
-          @p12
+          @p12,
+
+          CONVERT(DATE, @p13, 23)
         );
 
         /* ==============================================================
@@ -839,7 +883,9 @@ router.post("/register", requireAuth, async (req, res) => {
 
           contract_id,
 
-          related_report_number
+          related_report_number,
+
+          CONVERT(VARCHAR(10), report_received_date, 23) AS report_received_date
 
         FROM @InsertedReport;
 
@@ -1043,6 +1089,8 @@ router.get("/recent", requireAuth, async (req, res) => {
         ) AS uploaded_by_name,
 
         rn.Uploaded_At_UTC AS uploaded_at_utc,
+
+        CONVERT(VARCHAR(10), rn.Report_Received_Date, 23) AS report_received_date,
 
         rn.Status AS status,
 
