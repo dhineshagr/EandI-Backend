@@ -1971,6 +1971,7 @@ router.put(
       "purchase_dollars_calc",
       "caf",
       "caf_dollars",
+      "matched_member_number",
     ].includes(field)
       ? requireAdminOrAccountingDb(req, res, next)
       : next();
@@ -2141,262 +2142,102 @@ router.put(
          * Special processing for selected matched member.
          */
         if (fieldName === "matched_member_number") {
-          const selectedMemberNumber = String(new_value ?? "").trim();
-
+          const selectedNumber = String(new_value ?? "").trim();
+          const selectedId = String(req.body?.selected_member_id ?? "").trim();
+          const fail = (message, statusCode = 409) => {
+            throw Object.assign(new Error(message), { statusCode });
+          };
           const { rows: currentRows } = await txQuery(
             `
-            SELECT
-              Matched_Member_Number AS matched_member_number,
-              Matched_Member_Name AS matched_member_name
-            FROM dbo.Cur_Invoice_Detail
-            WHERE Cur_Detail_ID = @p1
-              AND Report_Number = @p2;
-            `,
+            SELECT Matched_Member_Number AS matched_member_number,
+              Matched_Member_Name AS matched_member_name,
+              Member_Address AS member_address, Member_City AS member_city,
+              Member_State AS member_state, Member_Zip AS member_zip,
+              DQ_Status AS dq_status, Approved_At_UTC AS approved_at_utc
+            FROM dbo.Cur_Invoice_Detail WITH (UPDLOCK, HOLDLOCK)
+            WHERE Cur_Detail_ID=@p1 AND Report_Number=@p2;
+          `,
             [curDetailId, rn],
           );
-
-          if (!currentRows.length) {
-            const error = new Error("Row not found");
-            error.statusCode = 404;
-            error.code = "DETAIL_ROW_NOT_FOUND";
-            throw error;
-          }
-
-          const oldMatchedNumber = currentRows[0].matched_member_number ?? "";
-
-          const oldMatchedName = currentRows[0].matched_member_name ?? "";
-
-          /*
-           * Clearing the selected member clears both matched values.
-           */
-          if (!selectedMemberNumber) {
-            const { rows: clearedRows } = await txQuery(
-              `
-              UPDATE dbo.Cur_Invoice_Detail
-              SET
-                Matched_Member_Number = NULL,
-                Matched_Member_Name = NULL,
-                Updated_At_UTC = GETUTCDATE()
-              OUTPUT INSERTED.*
-              WHERE Cur_Detail_ID = @p1
-                AND Report_Number = @p2;
-              `,
-              [curDetailId, rn],
-            );
-
-            await txQuery(
-              `
-              INSERT INTO dbo.Audit_Log
-              (
-                Report_Number,
-                Row_Key,
-                Field_Name,
-                Old_Value,
-                New_Value,
-                Changed_By,
-                Change_Reason,
-                Changed_At_UTC
-              )
-              VALUES
-              (
-                @p1,
-                @p2,
-                'matched_member_number',
-                @p3,
-                '',
-                @p4,
-                @p5,
-                GETUTCDATE()
-              );
-              `,
-              [
-                rn,
-                curDetailId,
-                String(oldMatchedNumber),
-                changedBy,
-                reason || "Matched member selection cleared",
-              ],
-            );
-
-            await txQuery(
-              `
-              INSERT INTO dbo.Audit_Log
-              (
-                Report_Number,
-                Row_Key,
-                Field_Name,
-                Old_Value,
-                New_Value,
-                Changed_By,
-                Change_Reason,
-                Changed_At_UTC
-              )
-              VALUES
-              (
-                @p1,
-                @p2,
-                'matched_member_name',
-                @p3,
-                '',
-                @p4,
-                @p5,
-                GETUTCDATE()
-              );
-              `,
-              [
-                rn,
-                curDetailId,
-                String(oldMatchedName),
-                changedBy,
-                reason || "Matched member selection cleared",
-              ],
-            );
-
-            return clearedRows[0];
-          }
-
-          /*
-           * Normalize leading zeros when matching.
-           *
-           * Examples:
-           *   000145 matches 145
-           *   002315 matches 2315
-           */
-          const { rows: memberRows } = await txQuery(
-            `
-            SELECT TOP 1
-              Member_Number AS member_number,
-              Member_Name AS member_name
-            FROM dbo.Ref_Member
-            WHERE
-              LTRIM(RTRIM(Member_Number)) = @p1
-
-              OR
-              (
-                TRY_CONVERT(BIGINT, LTRIM(RTRIM(Member_Number)))
-                  IS NOT NULL
-
-                AND TRY_CONVERT(BIGINT, LTRIM(RTRIM(@p1)))
-                  IS NOT NULL
-
-                AND TRY_CONVERT(BIGINT, LTRIM(RTRIM(Member_Number)))
-                  = TRY_CONVERT(BIGINT, LTRIM(RTRIM(@p1)))
-              )
-            ORDER BY
-              CASE
-                WHEN LTRIM(RTRIM(Member_Number)) = @p1
-                  THEN 0
-                ELSE 1
-              END,
-              Effective_To DESC,
-              Effective_From DESC;
-            `,
-            [selectedMemberNumber],
+          if (!currentRows.length) fail("Row not found", 404);
+          const current = currentRows[0];
+          if (
+            current.approved_at_utc ||
+            String(current.dq_status || "")
+              .trim()
+              .toLowerCase() === "approved"
+          )
+            fail("Approved rows cannot be changed");
+          const { rows: headers } = await txQuery(
+            `SELECT Status AS status,
+            Posting_Period AS posting_period, Posting_Period_Start AS posting_period_start
+            FROM dbo.Report_Number WHERE Report_Number=@p1`,
+            [rn],
           );
-
-          if (!memberRows.length) {
-            const error = new Error(
-              `Member Number '${selectedMemberNumber}' was not found.`,
+          if (
+            String(headers[0]?.status || "")
+              .trim()
+              .toLowerCase() === "approved"
+          )
+            fail("Approved reports cannot be changed");
+          await validateOpenPeriods(
+            [headers[0]?.posting_period, headers[0]?.posting_period_start],
+            txQuery,
+          );
+          let changes = {
+            matched_member_number: null,
+            matched_member_name: null,
+          };
+          if (selectedNumber) {
+            const { rows: members } = await txQuery(
+              `SELECT TOP 2
+              Member_Number AS matched_member_number, Member_Name AS matched_member_name,
+              Member_Address AS member_address, Member_City AS member_city,
+              Member_State AS member_state, Member_Zip AS member_zip
+              FROM dbo.Ref_Member
+              WHERE (@p2 = '' OR Member_ID = @p2)
+                AND (LTRIM(RTRIM(Member_Number)) = @p1 OR
+                  TRY_CONVERT(bigint, Member_Number) = TRY_CONVERT(bigint, @p1));`,
+              [selectedNumber, selectedId],
             );
-
-            error.statusCode = 400;
-            error.code = "MATCHED_MEMBER_NOT_FOUND";
-
-            throw error;
+            if (!members.length) fail("Selected member was not found", 400);
+            if (members.length !== 1)
+              fail(
+                "Multiple matching members. Select a specific member record from the lookup.",
+              );
+            changes = Object.fromEntries(
+              Object.entries(members[0]).map(([key, value]) => [
+                key,
+                nullIfEmpty(value),
+              ]),
+            );
           }
-
-          const matchedMemberNumber = String(
-            memberRows[0].member_number || selectedMemberNumber,
-          ).trim();
-
-          const matchedMemberName = String(
-            memberRows[0].member_name || "",
-          ).trim();
-
+          const fields = Object.keys(changes);
           const { rows: updatedRows } = await txQuery(
-            `
-            UPDATE dbo.Cur_Invoice_Detail
-            SET
-              Matched_Member_Number = @p1,
-              Matched_Member_Name = @p2,
-              Updated_At_UTC = GETUTCDATE()
-            OUTPUT INSERTED.*
-            WHERE Cur_Detail_ID = @p3
-              AND Report_Number = @p4;
-            `,
-            [matchedMemberNumber, matchedMemberName || null, curDetailId, rn],
+            `UPDATE dbo.Cur_Invoice_Detail
+            SET ${fields.map((field, i) => `${field}=@p${i + 1}`).join(", ")}, Updated_At_UTC=GETUTCDATE()
+            OUTPUT INSERTED.* WHERE Cur_Detail_ID=@p${fields.length + 1} AND Report_Number=@p${fields.length + 2};`,
+            [...Object.values(changes), curDetailId, rn],
           );
-
-          await txQuery(
-            `
-            INSERT INTO dbo.Audit_Log
-            (
-              Report_Number,
-              Row_Key,
-              Field_Name,
-              Old_Value,
-              New_Value,
-              Changed_By,
-              Change_Reason,
-              Changed_At_UTC
-            )
-            VALUES
-            (
-              @p1,
-              @p2,
-              'matched_member_number',
-              @p3,
-              @p4,
-              @p5,
-              @p6,
-              GETUTCDATE()
+          for (const field of fields) {
+            if ((current[field] ?? null) === (changes[field] ?? null)) continue;
+            await txQuery(
+              `INSERT INTO dbo.Audit_Log
+              (Report_Number, Row_Key, Field_Name, Old_Value, New_Value, Changed_By, Change_Reason, Changed_At_UTC)
+              VALUES (@p1,@p2,@p3,@p4,@p5,@p6,@p7,GETUTCDATE());`,
+              [
+                rn,
+                curDetailId,
+                field,
+                current[field] == null ? null : String(current[field]),
+                changes[field] == null ? null : String(changes[field]),
+                changedBy,
+                selectedNumber
+                  ? "Member selection / reference auto-population"
+                  : "Matched member selection cleared",
+              ],
             );
-            `,
-            [
-              rn,
-              curDetailId,
-              String(oldMatchedNumber),
-              matchedMemberNumber,
-              changedBy,
-              reason || "Matched member selected",
-            ],
-          );
-
-          await txQuery(
-            `
-            INSERT INTO dbo.Audit_Log
-            (
-              Report_Number,
-              Row_Key,
-              Field_Name,
-              Old_Value,
-              New_Value,
-              Changed_By,
-              Change_Reason,
-              Changed_At_UTC
-            )
-            VALUES
-            (
-              @p1,
-              @p2,
-              'matched_member_name',
-              @p3,
-              @p4,
-              @p5,
-              @p6,
-              GETUTCDATE()
-            );
-            `,
-            [
-              rn,
-              curDetailId,
-              String(oldMatchedName),
-              matchedMemberName,
-              changedBy,
-              reason || "Matched member name populated automatically",
-            ],
-          );
-
+          }
           return updatedRows[0];
         }
 
