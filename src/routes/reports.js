@@ -284,7 +284,9 @@ const editableDetailFields = new Set([
   "contract_price",
   "qty",
   "purchase_dollars",
+  "purchase_dollars_calc",
   "caf",
+  "caf_dollars",
 ]);
 
 /**
@@ -1688,6 +1690,19 @@ router.get(
 router.put(
   "/reports/:reportNumber/row/:curDetailId",
   requireAuth,
+  (req, res, next) => {
+    const field = String(req.body?.field_name || "")
+      .trim()
+      .toLowerCase();
+    return [
+      "purchase_dollars",
+      "purchase_dollars_calc",
+      "caf",
+      "caf_dollars",
+    ].includes(field)
+      ? requireAdminOrAccountingDb(req, res, next)
+      : next();
+  },
   async (req, res, next) => {
     try {
       const rn = asInt(req.params.reportNumber);
@@ -1728,6 +1743,119 @@ router.put(
       const changedBy = getCurrentUserIdentifier(req);
 
       const result = await withTransaction(async (txQuery) => {
+        // Financial corrections are atomic; source purchase and DQ status stay unchanged.
+        const financialColumns = {
+          purchase_dollars: "Purchase_Dollars_Calc",
+          purchase_dollars_calc: "Purchase_Dollars_Calc",
+          caf: "CAF",
+          caf_dollars: "CAF_Dollars",
+        };
+        if (Object.hasOwn(financialColumns, fieldName)) {
+          const fail = (message, statusCode = 400) => {
+            throw Object.assign(new Error(message), { statusCode });
+          };
+          const column = financialColumns[fieldName];
+          const blank =
+            new_value === null ||
+            (typeof new_value === "string" && !new_value.trim());
+          if (!blank && !["string", "number"].includes(typeof new_value))
+            fail("Invalid financial value");
+          const value = blank ? null : Number(new_value);
+          if (value !== null && !Number.isFinite(value))
+            fail("Invalid financial value");
+          const { rows: current } = await txQuery(
+            `
+            SELECT Purchase_Dollars_Calc AS purchase, CAF AS rate,
+                   CAF_Dollars AS amount, DQ_Status AS dq_status
+            FROM dbo.Cur_Invoice_Detail WITH (UPDLOCK, HOLDLOCK)
+            WHERE Cur_Detail_ID=@p1 AND Report_Number=@p2;
+          `,
+            [curDetailId, rn],
+          );
+          if (!current.length) fail("Row not found", 404);
+          const old = current[0];
+          if (
+            String(old.dq_status || "")
+              .trim()
+              .toLowerCase() === "approved"
+          )
+            fail("Approved rows cannot be edited", 409);
+          const { rows: header } = await txQuery(
+            `
+            SELECT Status AS status, Posting_Period AS posting_period,
+                   Posting_Period_Start AS posting_period_start
+            FROM dbo.Report_Number WHERE Report_Number=@p1;
+          `,
+            [rn],
+          );
+          if (
+            String(header[0]?.status || "")
+              .trim()
+              .toLowerCase() === "approved"
+          )
+            fail("Approved reports cannot be edited", 409);
+          await validateOpenPeriods(
+            [header[0]?.posting_period_start, header[0]?.posting_period],
+            txQuery,
+          );
+          await txQuery(
+            `UPDATE dbo.Cur_Invoice_Detail SET ${column}=@p1,
+            Updated_At_UTC=GETUTCDATE() WHERE Cur_Detail_ID=@p2 AND Report_Number=@p3;`,
+            [value, curDetailId, rn],
+          );
+          if (column !== "CAF_Dollars") {
+            await txQuery(
+              `UPDATE dbo.Cur_Invoice_Detail
+              SET CAF_Dollars=ROUND(Purchase_Dollars_Calc * CAF, 2)
+              WHERE Cur_Detail_ID=@p1 AND Report_Number=@p2;`,
+              [curDetailId, rn],
+            );
+          }
+          const { rows: saved } = await txQuery(
+            `SELECT * FROM dbo.Cur_Invoice_Detail
+            WHERE Cur_Detail_ID=@p1 AND Report_Number=@p2;`,
+            [curDetailId, rn],
+          );
+          const updated = saved[0];
+          const get = (name) =>
+            updated[
+              Object.keys(updated).find(
+                (k) => k.toLowerCase() === name.toLowerCase(),
+              )
+            ];
+          for (const [name, previous] of [
+            ["Purchase_Dollars_Calc", old.purchase],
+            ["CAF", old.rate],
+            ["CAF_Dollars", old.amount],
+          ]) {
+            const nextValue = get(name);
+            if (
+              (previous == null && nextValue == null) ||
+              (previous != null &&
+                nextValue != null &&
+                Number(previous) === Number(nextValue))
+            )
+              continue;
+            await txQuery(
+              `INSERT INTO dbo.Audit_Log
+              (Report_Number, Row_Key, Field_Name, Old_Value, New_Value, Changed_By, Change_Reason, Changed_At_UTC)
+              VALUES (@p1,@p2,@p3,@p4,@p5,@p6,@p7,GETUTCDATE());`,
+              [
+                rn,
+                curDetailId,
+                name.toLowerCase(),
+                previous == null ? null : String(previous),
+                nextValue == null ? null : String(nextValue),
+                changedBy,
+                name === column
+                  ? reason || "Manual correction"
+                  : "Automatic CAF recalculation",
+              ],
+            );
+          }
+          return updated;
+        }
+
         /*
          * Special processing for selected matched member.
          */
