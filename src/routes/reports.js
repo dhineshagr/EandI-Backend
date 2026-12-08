@@ -1687,6 +1687,95 @@ router.get(
    - Original Member_Number and Member_Name remain unchanged.
 ====================================================================== */
 
+// Task #13: report-wide CAF correction, including rows outside UI filters.
+router.put(
+  "/reports/:reportNumber/bulk-caf",
+  requireAuth,
+  requireAdminOrAccountingDb,
+  async (req, res, next) => {
+    try {
+      const rn = asInt(req.params.reportNumber);
+      const percent = req.body?.caf_percent;
+      if (
+        !rn ||
+        typeof percent !== "number" ||
+        !Number.isFinite(percent) ||
+        percent < 0 ||
+        percent > 100 ||
+        Math.abs(percent * 100 - Math.round(percent * 100)) > 1e-7
+      ) {
+        return res
+          .status(400)
+          .json({
+            error:
+              "Enter a CAF percentage from 0 to 100 with at most two decimal places.",
+          });
+      }
+      if (isBpUser(req))
+        return res.status(403).json({ error: "Internal users only" });
+      const rate = (percent / 100).toFixed(4);
+      const result = await withTransaction(async (txQuery) => {
+        await verifyReportAccess(req, rn, txQuery);
+        const { rows: headers } = await txQuery(
+          `SELECT Status AS status, FileName AS filename,
+          Posting_Period AS posting_period, Posting_Period_Start AS posting_period_start
+          FROM dbo.Report_Number WHERE Report_Number=@p1`,
+          [rn],
+        );
+        const header = headers[0];
+        const fail = (message) => {
+          throw Object.assign(new Error(message), { statusCode: 409 });
+        };
+        if (
+          !header ||
+          String(header.status || "")
+            .trim()
+            .toLowerCase() === "approved" ||
+          String(header.filename || "")
+            .trim()
+            .toUpperCase()
+            .startsWith("ZERO_SALES")
+        )
+          fail("Report cannot be edited");
+        await validateOpenPeriods(
+          [header.posting_period_start, header.posting_period],
+          txQuery,
+        );
+        const { rows } = await txQuery(
+          `
+          DECLARE @rate decimal(9,4) = CONVERT(decimal(9,4), @p2);
+          DECLARE @changes TABLE (id bigint, old_rate decimal(9,4), new_rate decimal(9,4),
+            old_amount decimal(18,2), new_amount decimal(18,2));
+          UPDATE d SET CAF=@rate, CAF_Dollars=ROUND(d.Purchase_Dollars_Calc * @rate, 2),
+            Updated_At_UTC=GETUTCDATE()
+          OUTPUT INSERTED.Cur_Detail_ID, DELETED.CAF, INSERTED.CAF,
+            DELETED.CAF_Dollars, INSERTED.CAF_Dollars INTO @changes
+          FROM dbo.Cur_Invoice_Detail d WITH (UPDLOCK, HOLDLOCK)
+          WHERE d.Report_Number=@p1 AND LOWER(LTRIM(RTRIM(COALESCE(d.DQ_Status,'')))) IN ('passed','failed','validated')
+            AND d.Approved_At_UTC IS NULL
+            AND (d.CAF IS NULL OR d.CAF<>@rate OR
+              d.CAF_Dollars<>ROUND(d.Purchase_Dollars_Calc*@rate,2) OR
+              (d.CAF_Dollars IS NULL AND d.Purchase_Dollars_Calc IS NOT NULL) OR
+              (d.CAF_Dollars IS NOT NULL AND d.Purchase_Dollars_Calc IS NULL));
+          INSERT INTO dbo.Audit_Log (Report_Number, Row_Key, Field_Name, Old_Value, New_Value, Changed_By, Change_Reason, Changed_At_UTC)
+          SELECT @p1,id,'caf',CONVERT(nvarchar(50),old_rate),CONVERT(nvarchar(50),new_rate),@p3,'Bulk CAF percentage update',GETUTCDATE()
+          FROM @changes WHERE old_rate IS NULL OR old_rate<>new_rate
+          UNION ALL
+          SELECT @p1,id,'caf_dollars',CONVERT(nvarchar(50),old_amount),CONVERT(nvarchar(50),new_amount),@p3,'Automatic CAF recalculation (bulk)',GETUTCDATE()
+          FROM @changes WHERE old_amount<>new_amount OR (old_amount IS NULL AND new_amount IS NOT NULL) OR (old_amount IS NOT NULL AND new_amount IS NULL);
+          SELECT COUNT(*) AS updated_count FROM @changes;
+        `,
+          [rn, rate, getCurrentUserIdentifier(req)],
+        );
+        return rows[0];
+      });
+      return res.json({ ok: true, updated_count: result.updated_count });
+    } catch (error) {
+      return sendRouteError(res, next, error);
+    }
+  },
+);
+
 router.put(
   "/reports/:reportNumber/row/:curDetailId",
   requireAuth,
