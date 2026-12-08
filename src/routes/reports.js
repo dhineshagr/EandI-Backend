@@ -565,6 +565,9 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
         r.FileName AS filename,
 
         r.Report_Type AS report_type,
+          r.Is_Ready_For_Approval AS is_ready_for_approval,
+          r.Ready_For_Approval_By AS ready_for_approval_by,
+          r.Ready_For_Approval_At_UTC AS ready_for_approval_at_utc,
 
 
         /* ================================================================
@@ -810,6 +813,11 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
           THEN 'approved'
 
 
+          WHEN r.Is_Ready_For_Approval = 1
+              AND COUNT(d.Cur_Detail_ID) > 0
+              AND SUM(CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(${effectiveDq("d")}, '')))) IN ('passed','validated','approved') THEN 1 ELSE 0 END) = COUNT(d.Cur_Detail_ID)
+              THEN 'ready_for_approval'
+
           /* --------------------------------------------------------------
              ALL ROWS PASSED
           -------------------------------------------------------------- */
@@ -825,7 +833,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
                   ${effectiveDq("d")},
                   ''
                 )
-              ) = 'passed'
+              ) IN ('passed','approved')
               THEN 1
               ELSE 0
             END
@@ -1019,7 +1027,10 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
 
         r.Uploaded_At_UTC,
 
-        r.Status
+        r.Status,
+        r.Is_Ready_For_Approval,
+        r.Ready_For_Approval_By,
+        r.Ready_For_Approval_At_UTC
 
 
       ORDER BY
@@ -1386,6 +1397,9 @@ router.get(
           r.Report_Number AS report_number,
           r.FileName AS filename,
           r.Report_Type AS report_type,
+          r.Is_Ready_For_Approval AS is_ready_for_approval,
+          r.Ready_For_Approval_By AS ready_for_approval_by,
+          r.Ready_For_Approval_At_UTC AS ready_for_approval_at_utc,
 
           COALESCE(
             NULLIF(period_data.selected_periods, ''),
@@ -1501,13 +1515,18 @@ router.get(
               ) = COUNT(d.Cur_Detail_ID)
               THEN 'approved'
 
-            /*
+            WHEN r.Is_Ready_For_Approval = 1
+              AND COUNT(d.Cur_Detail_ID) > 0
+              AND SUM(CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(${effectiveDq("d")}, '')))) IN ('passed','validated','approved') THEN 1 ELSE 0 END) = COUNT(d.Cur_Detail_ID)
+              THEN 'ready_for_approval'
+
+          /*
              * Every detail row passed.
              */
             WHEN COUNT(d.Cur_Detail_ID) > 0
               AND SUM(
                 CASE
-                  WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'passed'
+                  WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) IN ('passed','approved')
                     THEN 1
                   ELSE 0
                 END
@@ -1586,7 +1605,10 @@ router.get(
           r.Uploaded_By_Name,
           r.Uploaded_By_Type,
           r.Uploaded_At_UTC,
-          r.Status;
+          r.Status,
+          r.Is_Ready_For_Approval,
+          r.Ready_For_Approval_By,
+          r.Ready_For_Approval_At_UTC;
       `;
 
       const { rows } = await query(sql, [rn]);
@@ -1620,6 +1642,9 @@ router.get(
         uploaded_by_display: row.uploaded_by_display || "System",
         uploaded_at_utc: row.uploaded_at_utc || null,
         report_status: row.report_status,
+        is_ready_for_approval: Boolean(row.is_ready_for_approval),
+        ready_for_approval_by: row.ready_for_approval_by,
+        ready_for_approval_at_utc: row.ready_for_approval_at_utc,
       };
 
       const counts = {
@@ -1730,6 +1755,127 @@ router.get(
 ====================================================================== */
 
 // Task #13: report-wide CAF correction, including rows outside UI filters.
+// Task #18: serialize application readiness changes with report edits/approval.
+async function lockReadinessHeader(txQuery, rn) {
+  const { rows } = await txQuery(
+    `SELECT Status AS status, FileName AS filename,
+    Report_Type AS report_type, Is_Ready_For_Approval AS is_ready_for_approval,
+    Ready_For_Approval_By AS ready_for_approval_by,
+    Ready_For_Approval_At_UTC AS ready_for_approval_at_utc,
+    Posting_Period AS posting_period, Posting_Period_Start AS posting_period_start
+    FROM dbo.Report_Number WITH (UPDLOCK, HOLDLOCK) WHERE Report_Number=@p1;`,
+    [rn],
+  );
+  if (!rows.length)
+    throw Object.assign(new Error("Report not found"), { statusCode: 404 });
+  return rows[0];
+}
+
+async function setReportReadiness(txQuery, rn, header, ready, actor, reason) {
+  if (Boolean(header.is_ready_for_approval) === ready) return false;
+  await txQuery(
+    `UPDATE dbo.Report_Number SET Is_Ready_For_Approval=@p2,
+    Ready_For_Approval_By=CASE WHEN @p2=1 THEN @p3 ELSE NULL END,
+    Ready_For_Approval_At_UTC=CASE WHEN @p2=1 THEN SYSUTCDATETIME() ELSE NULL END,
+    Updated_At_UTC=SYSUTCDATETIME() WHERE Report_Number=@p1;`,
+    [rn, ready ? 1 : 0, actor],
+  );
+  await txQuery(
+    `INSERT INTO dbo.Users_Audit_Log (User_Email, Action, Context_JSON, Created_At_UTC)
+    VALUES (@p1,@p2,@p3,SYSUTCDATETIME());`,
+    [
+      actor,
+      ready ? "ready_for_approval" : "return_to_review",
+      JSON.stringify({
+        report_number: rn,
+        old_value: !ready,
+        new_value: ready,
+        reason,
+      }),
+    ],
+  );
+  // Report-level event: use NULL Row_Key where supported; otherwise anchor to an actual detail row.
+  await txQuery(
+    `DECLARE @rowKey bigint = NULL;
+    IF COLUMNPROPERTY(OBJECT_ID('dbo.Audit_Log'), 'Row_Key', 'AllowsNull') = 0
+      SELECT TOP 1 @rowKey=Cur_Detail_ID FROM dbo.Cur_Invoice_Detail WHERE Report_Number=@p1 ORDER BY Cur_Detail_ID;
+    INSERT INTO dbo.Audit_Log (Report_Number, Row_Key, Field_Name, Old_Value, New_Value, Changed_By, Change_Reason, Changed_At_UTC)
+    VALUES (@p1,@rowKey,'is_ready_for_approval',@p2,@p3,@p4,@p5,SYSUTCDATETIME());`,
+    [rn, ready ? "0" : "1", ready ? "1" : "0", actor, reason],
+  );
+  return true;
+}
+
+router.put(
+  "/reports/:reportNumber/readiness",
+  requireAuth,
+  requireAdminOrAccountingDb,
+  async (req, res, next) => {
+    try {
+      const rn = asInt(req.params.reportNumber);
+      const ready = req.body?.ready;
+      if (!rn || typeof ready !== "boolean")
+        return res
+          .status(400)
+          .json({ error: "Valid report number and boolean ready required" });
+      if (isBpUser(req))
+        return res.status(403).json({ error: "Internal users only" });
+      const actor = getCurrentUserIdentifier(req);
+      const result = await withTransaction(async (txQuery) => {
+        await verifyReportAccess(req, rn, txQuery);
+        const header = await lockReadinessHeader(txQuery, rn);
+        const fail = (message) => {
+          throw Object.assign(new Error(message), { statusCode: 409 });
+        };
+        if (
+          String(header.status || "")
+            .trim()
+            .toLowerCase() === "approved" ||
+          String(header.filename || "")
+            .trim()
+            .toUpperCase()
+            .startsWith("ZERO_SALES") ||
+          /^zero[ _-]*sales$/i.test(String(header.report_type || "").trim())
+        )
+          fail("Report is not eligible for readiness changes");
+        if (ready) {
+          await validateOpenPeriods(
+            [header.posting_period_start, header.posting_period],
+            txQuery,
+          );
+          const { rows } = await txQuery(
+            `SELECT COUNT(*) AS total_rows,
+            SUM(CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(d.DQ_Status,''))))='approved' THEN 1 ELSE 0 END) AS approved_count,
+            SUM(CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(${effectiveDq("d")},'')))) IN ('passed','validated','approved') THEN 0 ELSE 1 END) AS ineligible_count
+            FROM dbo.Cur_Invoice_Detail d WITH (UPDLOCK,HOLDLOCK) WHERE d.Report_Number=@p1;`,
+            [rn],
+          );
+          const counts = rows[0];
+          if (
+            !Number(counts.total_rows) ||
+            Number(counts.approved_count) === Number(counts.total_rows)
+          )
+            fail("Report has no remaining processed rows to review");
+          if (Number(counts.ineligible_count))
+            fail("Resolve outstanding validation issues before marking ready");
+        }
+        const changed = await setReportReadiness(
+          txQuery,
+          rn,
+          header,
+          ready,
+          actor,
+          ready ? "Mark Ready for Approval" : "Return to Review",
+        );
+        return { changed, ...(await lockReadinessHeader(txQuery, rn)) };
+      });
+      return res.json({ ok: true, ...result });
+    } catch (error) {
+      return sendRouteError(res, next, error);
+    }
+  },
+);
+
 router.put(
   "/reports/:reportNumber/bulk-caf",
   requireAuth,
@@ -1756,6 +1902,7 @@ router.put(
       const rate = (percent / 100).toFixed(4);
       const result = await withTransaction(async (txQuery) => {
         await verifyReportAccess(req, rn, txQuery);
+        const readinessHeader = await lockReadinessHeader(txQuery, rn);
         const { rows: headers } = await txQuery(
           `SELECT Status AS status, FileName AS filename,
           Posting_Period AS posting_period, Posting_Period_Start AS posting_period_start
@@ -1807,6 +1954,15 @@ router.put(
         `,
           [rn, rate, getCurrentUserIdentifier(req)],
         );
+        if (Number(rows[0].updated_count) > 0)
+          await setReportReadiness(
+            txQuery,
+            rn,
+            readinessHeader,
+            false,
+            getCurrentUserIdentifier(req),
+            "Readiness reset: bulk CAF correction",
+          );
         return rows[0];
       });
       return res.json({ ok: true, updated_count: result.updated_count });
@@ -1872,6 +2028,15 @@ router.put(
       const changedBy = getCurrentUserIdentifier(req);
 
       const result = await withTransaction(async (txQuery) => {
+        const readinessHeader = await lockReadinessHeader(txQuery, rn);
+        await setReportReadiness(
+          txQuery,
+          rn,
+          readinessHeader,
+          false,
+          changedBy,
+          "Readiness reset: report detail edit",
+        );
         // Financial corrections are atomic; source purchase and DQ status stay unchanged.
         const financialColumns = {
           purchase_dollars: "Purchase_Dollars_Calc",
@@ -2350,7 +2515,16 @@ router.put(
       const approver = getCurrentUserIdentifier(req);
 
       const approvedRows = await withTransaction(async (txQuery) => {
+        const readinessHeader = await lockReadinessHeader(txQuery, rn);
         await assertCafApproval(txQuery, rn);
+        await setReportReadiness(
+          txQuery,
+          rn,
+          readinessHeader,
+          false,
+          approver,
+          "Readiness cleared: report approved",
+        );
         const detailUpdate = await txQuery(
           `UPDATE dbo.Cur_Invoice_Detail
            SET DQ_Status='approved',
@@ -2438,6 +2612,7 @@ router.put(
       const approver = getCurrentUserIdentifier(req);
 
       const updatedRow = await withTransaction(async (txQuery) => {
+        const readinessHeader = await lockReadinessHeader(txQuery, rn);
         await assertCafApproval(txQuery, rn, curDetailId);
         const { rows: oldRows } = await txQuery(
           `SELECT DQ_Status AS dq_status
@@ -2475,6 +2650,19 @@ router.put(
           [rn, curDetailId, oldStatus, approver],
         );
 
+        const { rows: remaining } = await txQuery(
+          `SELECT TOP 1 Cur_Detail_ID FROM dbo.Cur_Invoice_Detail WHERE Report_Number=@p1 AND LOWER(COALESCE(DQ_Status,''))<>'approved';`,
+          [rn],
+        );
+        if (!remaining.length)
+          await setReportReadiness(
+            txQuery,
+            rn,
+            readinessHeader,
+            false,
+            approver,
+            "Readiness cleared: all rows approved",
+          );
         return updatedRows[0];
       });
 
