@@ -14,7 +14,7 @@ const cafMismatch = (alias = "d") => `(
 const memberMappingReview = (alias = "d") => `(
   ${alias}.Approved_At_UTC IS NULL
   AND LOWER(LTRIM(RTRIM(COALESCE(${alias}.DQ_Status,'')))) IN ('passed','failed','validated')
-  AND ${alias}.Match_Method LIKE 'Task10:%'
+  AND (${alias}.Match_Method LIKE 'Task10:%' OR ${alias}.Match_Method LIKE 'Task9:%')
   AND ${alias}.Match_Status = 'REVIEW_REQUIRED'
 )`;
 const effectiveDq = (alias = "d") =>
@@ -106,6 +106,40 @@ function resolveMemberLocation(d, candidates) {
     note: "No usable ZIP or city/state; select a member after review",
   };
 }
+// Task #9: supplier-scoped customer cross-reference; no ZIP-only inference.
+function resolveBhCustomer(d, candidates) {
+  const review = (note) => ({
+    status: "REVIEW_REQUIRED",
+    method: "Customer ID / Ship-to ZIP",
+    note,
+    task: 9,
+  });
+  if (!memberText(d.customer_id)) return review("B&H Customer ID missing");
+  const zip = memberZip(d.ship_zip);
+  if (!zip) return review("B&H Ship-to ZIP missing or invalid");
+  if (candidates.length !== 1 || !candidates[0].bh_ref_id)
+    return review("B&H customer mapping missing, ambiguous or orphaned");
+  const m = candidates[0];
+  // Conservative default: member ZIP fallback is not enabled until approved.
+  const refZip = memberZip(m.bh_ref_ship_zip);
+  if (!refZip)
+    return review(
+      "Reference Ship-to ZIP unavailable; member ZIP fallback pending approval",
+    );
+  if (zip !== refZip)
+    return review("B&H customer mapping Ship-to ZIP mismatch");
+  if (!memberText(m.bh_ref_number) || !memberText(m.bh_ref_name))
+    return review("Reference member incomplete");
+  return {
+    status: "AUTO_MATCH",
+    method: "Customer ID / Ship-to ZIP",
+    note: "Matched by supplier Customer ID and Ship-to ZIP",
+    number: m.bh_ref_number,
+    name: m.bh_ref_name,
+    task: 9,
+  };
+}
+
 async function validateLegacyMemberMappings(
   txQuery,
   rn,
@@ -114,19 +148,24 @@ async function validateLegacyMemberMappings(
   persist = false,
 ) {
   const { rows } = await txQuery(
-    `SELECT d.Cur_Detail_ID AS id, d.Member_Name AS member_name,
+    `SELECT d.Cur_Detail_ID AS id, d.Member_Name AS member_name, d.Customer_ID AS customer_id,
+    CASE WHEN rn.BP_Code = '12648674' AND (NULLIF(LTRIM(RTRIM(d.Member_Number)),'') IS NULL OR LTRIM(RTRIM(d.Member_Number)) IN ('0','B&H Photo') OR d.Match_Method LIKE 'Task9:%') THEN 1 ELSE 0 END AS bh_fallback,
+    x.Member_ID AS bh_xref_id,b.Member_ID AS bh_ref_id,b.Member_Number AS bh_ref_number,b.Member_Name AS bh_ref_name,b.Ship_To_Zip AS bh_ref_ship_zip,
     d.Ship_To_Zip AS ship_zip,d.Ship_To_City AS ship_city,d.Ship_To_State AS ship_state,
     d.Member_Zip AS member_zip,d.Member_City AS member_city,d.Member_State AS member_state,
     m.Member_ID AS ref_id,m.Member_Number AS ref_number,m.Member_Name AS ref_name,
     m.Member_Zip AS ref_zip,m.Member_City AS ref_city,m.Member_State AS ref_state,
     m.Ship_To_Zip AS ref_ship_zip,m.Ship_To_City AS ref_ship_city,m.Ship_To_State AS ref_ship_state
     FROM dbo.Cur_Invoice_Detail d WITH (UPDLOCK,HOLDLOCK)
+    JOIN dbo.Report_Number rn ON rn.Report_Number=d.Report_Number
+    LEFT JOIN dbo.Xref_BP_Customer_Member x ON rn.BP_Code='12648674' AND x.BP_Code=rn.BP_Code AND LTRIM(RTRIM(x.Customer_ID))=LTRIM(RTRIM(d.Customer_ID))
+    LEFT JOIN dbo.Ref_Member b ON b.Member_ID=x.Member_ID
     LEFT JOIN dbo.Ref_Member m ON (NULLIF(LTRIM(RTRIM(d.Member_Number)), '') = LTRIM(RTRIM(m.Member_Number))
       OR (TRY_CONVERT(bigint,d.Member_Number) > 0 AND TRY_CONVERT(bigint,d.Member_Number)=TRY_CONVERT(bigint,m.Member_Number)))
     WHERE d.Report_Number=@p1 AND d.Approved_At_UTC IS NULL
       AND LOWER(COALESCE(d.DQ_Status,'')) IN ('passed','failed','validated')
-      AND (d.Match_Method='Member Number does not match Zip Code' OR d.Match_Method LIKE 'Task10:%')
-      AND d.Match_Method <> 'Task10: Manual selection'
+      AND (d.Match_Method='Member Number does not match Zip Code' OR d.Match_Method LIKE 'Task10:%' OR d.Match_Method LIKE 'Task9:%' OR (rn.BP_Code='12648674' AND (NULLIF(LTRIM(RTRIM(d.Member_Number)),'') IS NULL OR LTRIM(RTRIM(d.Member_Number)) IN ('0','B&H Photo'))))
+      AND COALESCE(d.Match_Method,'') NOT IN ('Task10: Manual selection','Task9: Manual selection')
       AND NOT (NULLIF(d.Matched_Member_Number,'') IS NOT NULL AND NULLIF(d.Matched_Member_Name,'') IS NOT NULL
         AND EXISTS (SELECT 1 FROM dbo.Audit_Log a WHERE a.Report_Number=d.Report_Number AND a.Row_Key=d.Cur_Detail_ID
           AND a.Change_Reason='Member selection / reference auto-population' AND a.Field_Name IN ('matched_member_number','matched_member_name')
@@ -137,12 +176,20 @@ async function validateLegacyMemberMappings(
   const grouped = new Map();
   for (const row of rows) {
     if (!grouped.has(row.id))
-      grouped.set(row.id, { detail: row, candidates: [] });
-    if (row.ref_id != null) grouped.get(row.id).candidates.push(row);
+      grouped.set(row.id, { detail: row, candidates: [], bh: new Map() });
+    const group = grouped.get(row.id);
+    if (
+      row.ref_id != null &&
+      !group.candidates.some((m) => m.ref_id === row.ref_id)
+    )
+      group.candidates.push(row);
+    if (row.bh_xref_id != null) group.bh.set(String(row.bh_xref_id), row);
   }
-  const results = [...grouped.values()].map(({ detail, candidates }) => ({
+  const results = [...grouped.values()].map(({ detail, candidates, bh }) => ({
     id: detail.id,
-    ...resolveMemberLocation(detail, candidates),
+    ...(detail.bh_fallback
+      ? resolveBhCustomer(detail, [...bh.values()])
+      : resolveMemberLocation(detail, candidates)),
   }));
   if (persist) {
     for (const r of results) {
@@ -166,7 +213,7 @@ async function validateLegacyMemberMappings(
           rn,
           r.id,
           r.status,
-          `Task10: ${r.method}`,
+          `Task${r.task || 10}: ${r.method}`,
           r.note,
           r.number ?? null,
           r.name ?? null,
@@ -2024,6 +2071,8 @@ router.put(
             throw error;
           }
         }
+        if (automatic && Number(c.curated_count) > 5000)
+          return skip("LARGE_REPORT_MANUAL_VALIDATION_REQUIRED");
         const results = await validateLegacyMemberMappings(
           txQuery,
           rn,
@@ -2472,6 +2521,7 @@ router.put(
             );
           }
           if (
+            String(current.match_method || "").startsWith("Task9:") ||
             String(current.match_method || "").startsWith("Task10:") ||
             current.match_method === "Member Number does not match Zip Code"
           ) {
@@ -2479,8 +2529,8 @@ router.put(
               ? "AUTO_MATCH"
               : "REVIEW_REQUIRED";
             changes.match_method = selectedNumber
-              ? "Task10: Manual selection"
-              : "Task10: Selection cleared";
+              ? `${String(current.match_method || "").startsWith("Task9:") ? "Task9" : "Task10"}: Manual selection`
+              : `${String(current.match_method || "").startsWith("Task9:") ? "Task9" : "Task10"}: Selection cleared`;
             changes.match_notes = selectedNumber
               ? "Member confirmed by Accounting or Admin"
               : "Member selection cleared; validation required";
