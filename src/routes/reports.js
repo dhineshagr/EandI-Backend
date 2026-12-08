@@ -4,6 +4,33 @@ import { requireAuth, requireAdminOrAccountingDb } from "../middleware/auth.js";
 
 const router = Router();
 
+// Task #14: application-level CAF DQ; preserve pipeline-owned DQ fields.
+const cafMismatch = (alias = "d") => `(
+  LOWER(LTRIM(RTRIM(COALESCE(${alias}.DQ_Status, '')))) IN ('passed','failed','validated')
+  AND ${alias}.Approved_At_UTC IS NULL
+  AND ABS(ROUND(${alias}.Purchase_Dollars_Calc * ${alias}.CAF, 2) - ${alias}.CAF_Dollars) > 0.01
+)`;
+const effectiveDq = (alias = "d") =>
+  `(CASE WHEN ${cafMismatch(alias)} THEN 'FAILED' ELSE ${alias}.DQ_Status END)`;
+async function assertCafApproval(txQuery, rn, detailId = null) {
+  const { rows } = await txQuery(
+    `SELECT TOP 1 d.Cur_Detail_ID AS id
+    FROM dbo.Cur_Invoice_Detail d WITH (UPDLOCK, HOLDLOCK)
+    WHERE d.Report_Number=@p1
+      AND LOWER(LTRIM(RTRIM(COALESCE(d.DQ_Status,'')))) <> 'approved'
+      AND ABS(ROUND(d.Purchase_Dollars_Calc*d.CAF,2)-d.CAF_Dollars)>0.01
+      ${detailId === null ? "" : "AND d.Cur_Detail_ID=@p2"};`,
+    detailId === null ? [rn] : [rn, detailId],
+  );
+  if (rows.length)
+    throw Object.assign(
+      new Error(
+        "CAF Dollars mismatch exceeds $0.01. Correct the affected rows before approval.",
+      ),
+      { statusCode: 409, code: "CAF_ARITHMETIC_MISMATCH" },
+    );
+}
+
 /* ======================================================================
    Helpers
 ====================================================================== */
@@ -609,7 +636,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
           CASE
             WHEN LOWER(
               COALESCE(
-                d.DQ_Status,
+                ${effectiveDq("d")},
                 ''
               )
             ) = 'passed'
@@ -623,7 +650,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
           CASE
             WHEN LOWER(
               COALESCE(
-                d.DQ_Status,
+                ${effectiveDq("d")},
                 ''
               )
             ) = 'failed'
@@ -637,7 +664,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
           CASE
             WHEN LOWER(
               COALESCE(
-                d.DQ_Status,
+                ${effectiveDq("d")},
                 ''
               )
             ) = 'approved'
@@ -651,7 +678,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
           CASE
             WHEN LOWER(
               COALESCE(
-                d.DQ_Status,
+                ${effectiveDq("d")},
                 ''
               )
             ) = 'validated'
@@ -745,7 +772,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
             CASE
               WHEN LOWER(
                 COALESCE(
-                  d.DQ_Status,
+                  ${effectiveDq("d")},
                   ''
                 )
               ) = 'failed'
@@ -769,7 +796,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
             CASE
               WHEN LOWER(
                 COALESCE(
-                  d.DQ_Status,
+                  ${effectiveDq("d")},
                   ''
                 )
               ) = 'approved'
@@ -795,7 +822,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
             CASE
               WHEN LOWER(
                 COALESCE(
-                  d.DQ_Status,
+                  ${effectiveDq("d")},
                   ''
                 )
               ) = 'passed'
@@ -817,7 +844,7 @@ router.get("/reports/list", requireAuth, async (req, res, next) => {
             CASE
               WHEN LOWER(
                 COALESCE(
-                  d.DQ_Status,
+                  ${effectiveDq("d")},
                   ''
                 )
               ) = 'validated'
@@ -1385,7 +1412,7 @@ router.get(
 
           SUM(
             CASE
-              WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'passed'
+              WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'passed'
                 THEN 1
               ELSE 0
             END
@@ -1393,7 +1420,7 @@ router.get(
 
           SUM(
             CASE
-              WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'failed'
+              WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'failed'
                 THEN 1
               ELSE 0
             END
@@ -1401,7 +1428,7 @@ router.get(
 
           SUM(
             CASE
-              WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'approved'
+              WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'approved'
                 THEN 1
               ELSE 0
             END
@@ -1409,7 +1436,7 @@ router.get(
 
           SUM(
             CASE
-              WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'validated'
+              WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'validated'
                 THEN 1
               ELSE 0
             END
@@ -1454,7 +1481,7 @@ router.get(
              */
             WHEN SUM(
               CASE
-                WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'failed'
+                WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'failed'
                   THEN 1
                 ELSE 0
               END
@@ -1467,7 +1494,7 @@ router.get(
             WHEN COUNT(d.Cur_Detail_ID) > 0
               AND SUM(
                 CASE
-                  WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'approved'
+                  WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'approved'
                     THEN 1
                   ELSE 0
                 END
@@ -1480,7 +1507,7 @@ router.get(
             WHEN COUNT(d.Cur_Detail_ID) > 0
               AND SUM(
                 CASE
-                  WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'passed'
+                  WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'passed'
                     THEN 1
                   ELSE 0
                 END
@@ -1492,7 +1519,7 @@ router.get(
              */
             WHEN SUM(
               CASE
-                WHEN LOWER(COALESCE(d.DQ_Status, '')) = 'validated'
+                WHEN LOWER(COALESCE(${effectiveDq("d")}, '')) = 'validated'
                   THEN 1
                 ELSE 0
               END
@@ -1639,15 +1666,15 @@ router.get(
       await verifyReportAccess(req, rn);
 
       let sql = `
-      SELECT *
-      FROM cur_invoice_detail
-      WHERE report_number=@p1
+      SELECT d.*, CASE WHEN ${cafMismatch("d")} THEN 1 ELSE 0 END AS app_caf_mismatch
+      FROM dbo.Cur_Invoice_Detail d
+      WHERE d.report_number=@p1
     `;
 
       const params = [rn];
 
       if (status) {
-        sql += ` AND dq_status=@p${params.length + 1}`;
+        sql += ` AND ${effectiveDq("d")}=@p${params.length + 1}`;
         params.push(status);
       }
 
@@ -1665,7 +1692,22 @@ router.get(
       const { rows } = await query(sql, params);
 
       res.json({
-        rows,
+        rows: rows.map(({ app_caf_mismatch, ...row }) => {
+          if (!app_caf_mismatch) return row;
+          const statusKey =
+            Object.keys(row).find((k) => k.toLowerCase() === "dq_status") ||
+            "DQ_Status";
+          const messageKey =
+            Object.keys(row).find((k) => k.toLowerCase() === "dq_messages") ||
+            "DQ_Messages";
+          const prior = String(row[messageKey] ?? "").trim();
+          row[statusKey] = "FAILED";
+          row[messageKey] =
+            prior && prior.toLowerCase() !== "valid"
+              ? `${prior}; CAF Dollars mismatch (tolerance $0.01)`
+              : "CAF Dollars mismatch (tolerance $0.01)";
+          return row;
+        }),
         count: rows.length,
       });
     } catch (err) {
@@ -1704,12 +1746,10 @@ router.put(
         percent > 100 ||
         Math.abs(percent * 100 - Math.round(percent * 100)) > 1e-7
       ) {
-        return res
-          .status(400)
-          .json({
-            error:
-              "Enter a CAF percentage from 0 to 100 with at most two decimal places.",
-          });
+        return res.status(400).json({
+          error:
+            "Enter a CAF percentage from 0 to 100 with at most two decimal places.",
+        });
       }
       if (isBpUser(req))
         return res.status(403).json({ error: "Internal users only" });
@@ -2310,6 +2350,7 @@ router.put(
       const approver = getCurrentUserIdentifier(req);
 
       const approvedRows = await withTransaction(async (txQuery) => {
+        await assertCafApproval(txQuery, rn);
         const detailUpdate = await txQuery(
           `UPDATE dbo.Cur_Invoice_Detail
            SET DQ_Status='approved',
@@ -2397,6 +2438,7 @@ router.put(
       const approver = getCurrentUserIdentifier(req);
 
       const updatedRow = await withTransaction(async (txQuery) => {
+        await assertCafApproval(txQuery, rn, curDetailId);
         const { rows: oldRows } = await txQuery(
           `SELECT DQ_Status AS dq_status
            FROM dbo.Cur_Invoice_Detail
