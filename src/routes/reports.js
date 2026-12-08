@@ -1780,20 +1780,7 @@ async function setReportReadiness(txQuery, rn, header, ready, actor, reason) {
     Updated_At_UTC=SYSUTCDATETIME() WHERE Report_Number=@p1;`,
     [rn, ready ? 1 : 0, actor],
   );
-  await txQuery(
-    `INSERT INTO dbo.Users_Audit_Log (User_Email, Action, Context_JSON, Created_At_UTC)
-    VALUES (@p1,@p2,@p3,SYSUTCDATETIME());`,
-    [
-      actor,
-      ready ? "ready_for_approval" : "return_to_review",
-      JSON.stringify({
-        report_number: rn,
-        old_value: !ready,
-        new_value: ready,
-        reason,
-      }),
-    ],
-  );
+  // Readiness is audited in dbo.Audit_Log below; no Users_Audit_Log schema dependency.
   // Report-level event: use NULL Row_Key where supported; otherwise anchor to an actual detail row.
   await txQuery(
     `DECLARE @rowKey bigint = NULL;
