@@ -10,8 +10,15 @@ const cafMismatch = (alias = "d") => `(
   AND ${alias}.Approved_At_UTC IS NULL
   AND ABS(ROUND(${alias}.Purchase_Dollars_Calc * ${alias}.CAF, 2) - ${alias}.CAF_Dollars) > 0.01
 )`;
+// Only Task #10 review results affect application DQ; pipeline DQ is unchanged.
+const memberMappingReview = (alias = "d") => `(
+  ${alias}.Approved_At_UTC IS NULL
+  AND LOWER(LTRIM(RTRIM(COALESCE(${alias}.DQ_Status,'')))) IN ('passed','failed','validated')
+  AND ${alias}.Match_Method LIKE 'Task10:%'
+  AND ${alias}.Match_Status = 'REVIEW_REQUIRED'
+)`;
 const effectiveDq = (alias = "d") =>
-  `(CASE WHEN ${cafMismatch(alias)} THEN 'FAILED' ELSE ${alias}.DQ_Status END)`;
+  `(CASE WHEN ${cafMismatch(alias)} OR ${memberMappingReview(alias)} THEN 'FAILED' ELSE ${alias}.DQ_Status END)`;
 async function assertCafApproval(txQuery, rn, detailId = null) {
   const { rows } = await txQuery(
     `SELECT TOP 1 d.Cur_Detail_ID AS id
@@ -119,6 +126,7 @@ async function validateLegacyMemberMappings(
     WHERE d.Report_Number=@p1 AND d.Approved_At_UTC IS NULL
       AND LOWER(COALESCE(d.DQ_Status,'')) IN ('passed','failed','validated')
       AND (d.Match_Method='Member Number does not match Zip Code' OR d.Match_Method LIKE 'Task10:%')
+      AND d.Match_Method <> 'Task10: Manual selection'
       AND NOT (NULLIF(d.Matched_Member_Number,'') IS NOT NULL AND NULLIF(d.Matched_Member_Name,'') IS NOT NULL
         AND EXISTS (SELECT 1 FROM dbo.Audit_Log a WHERE a.Report_Number=d.Report_Number AND a.Row_Key=d.Cur_Detail_ID
           AND a.Change_Reason='Member selection / reference auto-population' AND a.Field_Name IN ('matched_member_number','matched_member_name')
@@ -141,11 +149,14 @@ async function validateLegacyMemberMappings(
       await txQuery(
         `DECLARE @changes TABLE (old_status nvarchar(max),new_status nvarchar(max),old_method nvarchar(max),new_method nvarchar(max),old_notes nvarchar(max),new_notes nvarchar(max),old_number nvarchar(max),new_number nvarchar(max),old_name nvarchar(max),new_name nvarchar(max));
         UPDATE dbo.Cur_Invoice_Detail SET Match_Status=@p3, Match_Method=@p4, Match_Notes=@p5,
-          Matched_Member_Number=CASE WHEN @p3='AUTO_MATCH' THEN @p6 ELSE Matched_Member_Number END,
-          Matched_Member_Name=CASE WHEN @p3='AUTO_MATCH' THEN @p7 ELSE Matched_Member_Name END,
+          Matched_Member_Number=@p6,
+          Matched_Member_Name=@p7,
           Updated_At_UTC=SYSUTCDATETIME()
         OUTPUT DELETED.Match_Status,INSERTED.Match_Status,DELETED.Match_Method,INSERTED.Match_Method,DELETED.Match_Notes,INSERTED.Match_Notes,DELETED.Matched_Member_Number,INSERTED.Matched_Member_Number,DELETED.Matched_Member_Name,INSERTED.Matched_Member_Name INTO @changes
-        WHERE Report_Number=@p1 AND Cur_Detail_ID=@p2;
+        WHERE Report_Number=@p1 AND Cur_Detail_ID=@p2
+          AND Approved_At_UTC IS NULL
+          AND EXISTS (SELECT Match_Status,Match_Method,Match_Notes,Matched_Member_Number,Matched_Member_Name
+                      EXCEPT SELECT @p3,@p4,@p5,@p6,@p7);
         INSERT INTO dbo.Audit_Log (Report_Number,Row_Key,Field_Name,Old_Value,New_Value,Changed_By,Change_Reason,Changed_At_UTC)
         SELECT @p1,@p2,v.field,v.old_value,v.new_value,@p8,'Enhanced member mapping validation',SYSUTCDATETIME()
         FROM @changes c CROSS APPLY (VALUES ('match_status',c.old_status,c.new_status),('match_method',c.old_method,c.new_method),('match_notes',c.old_notes,c.new_notes),('matched_member_number',c.old_number,c.new_number),('matched_member_name',c.old_name,c.new_name)) v(field,old_value,new_value)
@@ -1851,7 +1862,8 @@ router.get(
       await verifyReportAccess(req, rn);
 
       let sql = `
-      SELECT d.*, CASE WHEN ${cafMismatch("d")} THEN 1 ELSE 0 END AS app_caf_mismatch
+      SELECT d.*, CASE WHEN ${cafMismatch("d")} THEN 1 ELSE 0 END AS app_caf_mismatch,
+        CASE WHEN ${memberMappingReview("d")} THEN 1 ELSE 0 END AS app_member_review
       FROM dbo.Cur_Invoice_Detail d
       WHERE d.report_number=@p1
     `;
@@ -1877,8 +1889,8 @@ router.get(
       const { rows } = await query(sql, params);
 
       res.json({
-        rows: rows.map(({ app_caf_mismatch, ...row }) => {
-          if (!app_caf_mismatch) return row;
+        rows: rows.map(({ app_caf_mismatch, app_member_review, ...row }) => {
+          if (!app_caf_mismatch && !app_member_review) return row;
           const statusKey =
             Object.keys(row).find((k) => k.toLowerCase() === "dq_status") ||
             "DQ_Status";
@@ -1887,10 +1899,15 @@ router.get(
             "DQ_Messages";
           const prior = String(row[messageKey] ?? "").trim();
           row[statusKey] = "FAILED";
-          row[messageKey] =
-            prior && prior.toLowerCase() !== "valid"
-              ? `${prior}; CAF Dollars mismatch (tolerance $0.01)`
-              : "CAF Dollars mismatch (tolerance $0.01)";
+          row[messageKey] = [
+            prior && prior.toLowerCase() !== "valid" ? prior : null,
+            app_caf_mismatch ? "CAF Dollars mismatch (tolerance $0.01)" : null,
+            app_member_review
+              ? "Enhanced member mapping requires review"
+              : null,
+          ]
+            .filter(Boolean)
+            .join("; ");
           return row;
         }),
         count: rows.length,
@@ -1962,22 +1979,51 @@ router.put(
       const rn = asInt(req.params.reportNumber);
       if (!rn) return res.status(400).json({ error: "Invalid report number" });
       const persist = req.body?.apply === true;
+      const automatic = req.body?.automatic === true;
+      if (isBpUser(req))
+        return res.status(403).json({ error: "Internal users only" });
       const actor = getCurrentUserIdentifier(req);
-      const results = await withTransaction(async (txQuery) => {
+      const outcome = await withTransaction(async (txQuery) => {
         await verifyReportAccess(req, rn, txQuery);
         const header = await lockReadinessHeader(txQuery, rn);
+        const skip = (reason) => ({ skipped: true, reason, results: [] });
         if (
-          String(header.status || "").toLowerCase() === "approved" ||
-          /^ZERO_SALES/i.test(header.filename || "")
+          String(header.status || "")
+            .trim()
+            .toLowerCase() === "approved" ||
+          /^ZERO_SALES/i.test(String(header.filename || "").trim()) ||
+          /^zero[ _-]*sales$/i.test(String(header.report_type || "").trim()) ||
+          header.is_ready_for_approval
         )
-          throw Object.assign(new Error("Report cannot be revalidated"), {
-            statusCode: 409,
-          });
-        if (persist)
-          await validateOpenPeriods(
-            [header.posting_period_start, header.posting_period],
-            txQuery,
-          );
+          return skip("REPORT_LOCKED_OR_ZERO_SALES");
+        // Eligibility heuristic, not an Informatica completion event.
+        const { rows: counts } = await txQuery(
+          `SELECT
+          (SELECT COUNT_BIG(*) FROM dbo.Stg_Invoice_Raw WHERE Report_Number=@p1) AS staging_count,
+          COUNT_BIG(*) AS curated_count,
+          COUNT_BIG(CASE WHEN LOWER(LTRIM(RTRIM(COALESCE(DQ_Status,'')))) IN ('passed','failed','validated','approved') THEN 1 END) AS processed_count
+          FROM dbo.Cur_Invoice_Detail WITH (UPDLOCK,HOLDLOCK) WHERE Report_Number=@p1;`,
+          [rn],
+        );
+        const c = counts[0];
+        if (
+          !Number(c.staging_count) ||
+          Number(c.staging_count) !== Number(c.curated_count) ||
+          Number(c.curated_count) !== Number(c.processed_count)
+        )
+          return skip("PROCESSING_NOT_RECONCILED");
+        if (persist) {
+          try {
+            await validateOpenPeriods(
+              [header.posting_period_start, header.posting_period],
+              txQuery,
+            );
+          } catch (error) {
+            if (automatic && error.code === "ACCOUNTING_PERIOD_CLOSED")
+              return skip(error.code);
+            throw error;
+          }
+        }
         const results = await validateLegacyMemberMappings(
           txQuery,
           rn,
@@ -1985,20 +2031,13 @@ router.put(
           null,
           persist,
         );
-        if (persist && results.length)
-          await setReportReadiness(
-            txQuery,
-            rn,
-            header,
-            false,
-            actor,
-            "Readiness reset: enhanced member mapping validation",
-          );
-        return results;
+        return { skipped: false, results };
       });
+      const { results, ...metadata } = outcome;
       return res.json({
         ok: true,
-        applied: persist,
+        ...metadata,
+        applied: persist && !outcome.skipped,
         total: results.length,
         auto_matched: results.filter((r) => r.status === "AUTO_MATCH").length,
         review_required: results.filter((r) => r.status !== "AUTO_MATCH")
@@ -2372,6 +2411,7 @@ router.put(
               Matched_Member_Name AS matched_member_name,
               Member_Address AS member_address, Member_City AS member_city,
               Member_State AS member_state, Member_Zip AS member_zip,
+              Match_Status AS match_status, Match_Method AS match_method, Match_Notes AS match_notes,
               DQ_Status AS dq_status, Approved_At_UTC AS approved_at_utc
             FROM dbo.Cur_Invoice_Detail WITH (UPDLOCK, HOLDLOCK)
             WHERE Cur_Detail_ID=@p1 AND Report_Number=@p2;
@@ -2430,6 +2470,20 @@ router.put(
                 nullIfEmpty(value),
               ]),
             );
+          }
+          if (
+            String(current.match_method || "").startsWith("Task10:") ||
+            current.match_method === "Member Number does not match Zip Code"
+          ) {
+            changes.match_status = selectedNumber
+              ? "AUTO_MATCH"
+              : "REVIEW_REQUIRED";
+            changes.match_method = selectedNumber
+              ? "Task10: Manual selection"
+              : "Task10: Selection cleared";
+            changes.match_notes = selectedNumber
+              ? "Member confirmed by Accounting or Admin"
+              : "Member selection cleared; validation required";
           }
           const fields = Object.keys(changes);
           const { rows: updatedRows } = await txQuery(
