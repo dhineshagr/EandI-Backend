@@ -31,6 +31,166 @@ async function assertCafApproval(txQuery, rn, detailId = null) {
     );
 }
 
+// Task #10: revalidate legacy ZIP mismatch records without changing pipeline DQ.
+const memberText = (v) =>
+  String(v ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, " ");
+const memberZip = (v) => {
+  const z = memberText(v);
+  return /^\d{5}(?:-?\d{4})?$/.test(z) && z.slice(0, 5) !== "00000"
+    ? z.slice(0, 5)
+    : "";
+};
+function resolveMemberLocation(d, candidates) {
+  const stages = [
+    ["Ship-to ZIP", memberZip(d.ship_zip), null],
+    ["Ship-to City/State", memberText(d.ship_city), memberText(d.ship_state)],
+    ["Member ZIP", memberZip(d.member_zip), null],
+    [
+      "Member City/State",
+      memberText(d.member_city),
+      memberText(d.member_state),
+    ],
+  ];
+  for (const [method, value, state] of stages) {
+    if (!value || (state !== null && !state)) continue;
+    const matches = candidates.filter((m) =>
+      state === null
+        ? [memberZip(m.ref_zip), memberZip(m.ref_ship_zip)].includes(value)
+        : [
+            [m.ref_city, m.ref_state],
+            [m.ref_ship_city, m.ref_ship_state],
+          ].some(
+            ([c, s]) => memberText(c) === value && memberText(s) === state,
+          ),
+    );
+    if (matches.length === 1) {
+      const m = matches[0];
+      if (
+        state !== null &&
+        memberText(d.member_name) !== memberText(m.ref_name)
+      )
+        return {
+          status: "REVIEW_REQUIRED",
+          method,
+          note: "City/state matches; confirm differing member name using member lookup",
+        };
+      return {
+        status: "AUTO_MATCH",
+        method,
+        note: `Matched by member number and ${method}`,
+        number: m.ref_number,
+        name: m.ref_name,
+      };
+    }
+    return {
+      status: "REVIEW_REQUIRED",
+      method,
+      note: matches.length
+        ? "Multiple reference members; select a specific member"
+        : "Member number/location mismatch; select a member after review",
+    };
+  }
+  return {
+    status: "REVIEW_REQUIRED",
+    method: "No location",
+    note: "No usable ZIP or city/state; select a member after review",
+  };
+}
+async function validateLegacyMemberMappings(
+  txQuery,
+  rn,
+  actor,
+  detailId = null,
+  persist = false,
+) {
+  const { rows } = await txQuery(
+    `SELECT d.Cur_Detail_ID AS id, d.Member_Name AS member_name,
+    d.Ship_To_Zip AS ship_zip,d.Ship_To_City AS ship_city,d.Ship_To_State AS ship_state,
+    d.Member_Zip AS member_zip,d.Member_City AS member_city,d.Member_State AS member_state,
+    m.Member_ID AS ref_id,m.Member_Number AS ref_number,m.Member_Name AS ref_name,
+    m.Member_Zip AS ref_zip,m.Member_City AS ref_city,m.Member_State AS ref_state,
+    m.Ship_To_Zip AS ref_ship_zip,m.Ship_To_City AS ref_ship_city,m.Ship_To_State AS ref_ship_state
+    FROM dbo.Cur_Invoice_Detail d WITH (UPDLOCK,HOLDLOCK)
+    LEFT JOIN dbo.Ref_Member m ON (NULLIF(LTRIM(RTRIM(d.Member_Number)), '') = LTRIM(RTRIM(m.Member_Number))
+      OR (TRY_CONVERT(bigint,d.Member_Number) > 0 AND TRY_CONVERT(bigint,d.Member_Number)=TRY_CONVERT(bigint,m.Member_Number)))
+    WHERE d.Report_Number=@p1 AND d.Approved_At_UTC IS NULL
+      AND LOWER(COALESCE(d.DQ_Status,'')) IN ('passed','failed','validated')
+      AND (d.Match_Method='Member Number does not match Zip Code' OR d.Match_Method LIKE 'Task10:%')
+      AND NOT (NULLIF(d.Matched_Member_Number,'') IS NOT NULL AND NULLIF(d.Matched_Member_Name,'') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM dbo.Audit_Log a WHERE a.Report_Number=d.Report_Number AND a.Row_Key=d.Cur_Detail_ID
+          AND a.Change_Reason='Member selection / reference auto-population' AND a.Field_Name IN ('matched_member_number','matched_member_name')
+          AND a.Changed_At_UTC >= COALESCE((SELECT MAX(b.Changed_At_UTC) FROM dbo.Audit_Log b WHERE b.Report_Number=d.Report_Number AND b.Row_Key=d.Cur_Detail_ID AND b.Change_Reason='Matched member selection cleared'), CONVERT(datetime2,'19000101'))))
+      ${detailId === null ? "" : "AND d.Cur_Detail_ID=@p2"};`,
+    detailId === null ? [rn] : [rn, detailId],
+  );
+  const grouped = new Map();
+  for (const row of rows) {
+    if (!grouped.has(row.id))
+      grouped.set(row.id, { detail: row, candidates: [] });
+    if (row.ref_id != null) grouped.get(row.id).candidates.push(row);
+  }
+  const results = [...grouped.values()].map(({ detail, candidates }) => ({
+    id: detail.id,
+    ...resolveMemberLocation(detail, candidates),
+  }));
+  if (persist) {
+    for (const r of results) {
+      await txQuery(
+        `DECLARE @changes TABLE (old_status nvarchar(max),new_status nvarchar(max),old_method nvarchar(max),new_method nvarchar(max),old_notes nvarchar(max),new_notes nvarchar(max),old_number nvarchar(max),new_number nvarchar(max),old_name nvarchar(max),new_name nvarchar(max));
+        UPDATE dbo.Cur_Invoice_Detail SET Match_Status=@p3, Match_Method=@p4, Match_Notes=@p5,
+          Matched_Member_Number=CASE WHEN @p3='AUTO_MATCH' THEN @p6 ELSE Matched_Member_Number END,
+          Matched_Member_Name=CASE WHEN @p3='AUTO_MATCH' THEN @p7 ELSE Matched_Member_Name END,
+          Updated_At_UTC=SYSUTCDATETIME()
+        OUTPUT DELETED.Match_Status,INSERTED.Match_Status,DELETED.Match_Method,INSERTED.Match_Method,DELETED.Match_Notes,INSERTED.Match_Notes,DELETED.Matched_Member_Number,INSERTED.Matched_Member_Number,DELETED.Matched_Member_Name,INSERTED.Matched_Member_Name INTO @changes
+        WHERE Report_Number=@p1 AND Cur_Detail_ID=@p2;
+        INSERT INTO dbo.Audit_Log (Report_Number,Row_Key,Field_Name,Old_Value,New_Value,Changed_By,Change_Reason,Changed_At_UTC)
+        SELECT @p1,@p2,v.field,v.old_value,v.new_value,@p8,'Enhanced member mapping validation',SYSUTCDATETIME()
+        FROM @changes c CROSS APPLY (VALUES ('match_status',c.old_status,c.new_status),('match_method',c.old_method,c.new_method),('match_notes',c.old_notes,c.new_notes),('matched_member_number',c.old_number,c.new_number),('matched_member_name',c.old_name,c.new_name)) v(field,old_value,new_value)
+        WHERE v.old_value<>v.new_value OR (v.old_value IS NULL AND v.new_value IS NOT NULL) OR (v.old_value IS NOT NULL AND v.new_value IS NULL);
+        `,
+        [
+          rn,
+          r.id,
+          r.status,
+          `Task10: ${r.method}`,
+          r.note,
+          r.number ?? null,
+          r.name ?? null,
+          actor,
+        ],
+      );
+    }
+  }
+  return results;
+}
+async function assertMemberMappingApproval(
+  txQuery,
+  rn,
+  actor,
+  detailId = null,
+) {
+  const results = await validateLegacyMemberMappings(
+    txQuery,
+    rn,
+    actor,
+    detailId,
+    false,
+  );
+  const unresolved = results.filter((r) => r.status !== "AUTO_MATCH");
+  if (unresolved.length)
+    throw Object.assign(
+      new Error(
+        `Member mapping requires review for ${unresolved.length} row(s). Select the correct member before approval.`,
+      ),
+      { statusCode: 409, code: "MEMBER_MAPPING_REVIEW_REQUIRED" },
+    );
+  if (results.length)
+    await validateLegacyMemberMappings(txQuery, rn, actor, detailId, true);
+}
+
 /* ======================================================================
    Helpers
 ====================================================================== */
@@ -1794,6 +1954,64 @@ async function setReportReadiness(txQuery, rn, header, ready, actor, reason) {
 }
 
 router.put(
+  "/reports/:reportNumber/validate-member-mapping",
+  requireAuth,
+  requireAdminOrAccountingDb,
+  async (req, res, next) => {
+    try {
+      const rn = asInt(req.params.reportNumber);
+      if (!rn) return res.status(400).json({ error: "Invalid report number" });
+      const persist = req.body?.apply === true;
+      const actor = getCurrentUserIdentifier(req);
+      const results = await withTransaction(async (txQuery) => {
+        await verifyReportAccess(req, rn, txQuery);
+        const header = await lockReadinessHeader(txQuery, rn);
+        if (
+          String(header.status || "").toLowerCase() === "approved" ||
+          /^ZERO_SALES/i.test(header.filename || "")
+        )
+          throw Object.assign(new Error("Report cannot be revalidated"), {
+            statusCode: 409,
+          });
+        if (persist)
+          await validateOpenPeriods(
+            [header.posting_period_start, header.posting_period],
+            txQuery,
+          );
+        const results = await validateLegacyMemberMappings(
+          txQuery,
+          rn,
+          actor,
+          null,
+          persist,
+        );
+        if (persist && results.length)
+          await setReportReadiness(
+            txQuery,
+            rn,
+            header,
+            false,
+            actor,
+            "Readiness reset: enhanced member mapping validation",
+          );
+        return results;
+      });
+      return res.json({
+        ok: true,
+        applied: persist,
+        total: results.length,
+        auto_matched: results.filter((r) => r.status === "AUTO_MATCH").length,
+        review_required: results.filter((r) => r.status !== "AUTO_MATCH")
+          .length,
+        results,
+      });
+    } catch (error) {
+      return sendRouteError(res, next, error);
+    }
+  },
+);
+
+router.put(
   "/reports/:reportNumber/readiness",
   requireAuth,
   requireAdminOrAccountingDb,
@@ -1826,6 +2044,7 @@ router.put(
         )
           fail("Report is not eligible for readiness changes");
         if (ready) {
+          await assertMemberMappingApproval(txQuery, rn, actor);
           await validateOpenPeriods(
             [header.posting_period_start, header.posting_period],
             txQuery,
@@ -2334,6 +2553,7 @@ router.put(
 router.put(
   "/reports/:reportNumber/approve",
   requireAuth,
+  requireAdminOrAccountingDb,
   async (req, res, next) => {
     try {
       const rn = asInt(req.params.reportNumber);
@@ -2345,6 +2565,7 @@ router.put(
       const approvedRows = await withTransaction(async (txQuery) => {
         const readinessHeader = await lockReadinessHeader(txQuery, rn);
         await assertCafApproval(txQuery, rn);
+        await assertMemberMappingApproval(txQuery, rn, approver);
         await setReportReadiness(
           txQuery,
           rn,
@@ -2427,6 +2648,7 @@ router.put(
 router.put(
   "/reports/:reportNumber/row/:curDetailId/approve",
   requireAuth,
+  requireAdminOrAccountingDb,
   async (req, res, next) => {
     try {
       const rn = asInt(req.params.reportNumber);
@@ -2442,6 +2664,7 @@ router.put(
       const updatedRow = await withTransaction(async (txQuery) => {
         const readinessHeader = await lockReadinessHeader(txQuery, rn);
         await assertCafApproval(txQuery, rn, curDetailId);
+        await assertMemberMappingApproval(txQuery, rn, approver, curDetailId);
         const { rows: oldRows } = await txQuery(
           `SELECT DQ_Status AS dq_status
            FROM dbo.Cur_Invoice_Detail
